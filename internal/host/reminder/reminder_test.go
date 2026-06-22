@@ -2,6 +2,7 @@ package reminder
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/voocel/agentcore"
@@ -202,4 +203,80 @@ func TestEditorStopGuard_TaskAware(t *testing.T) {
 			t.Fatal("review task must be satisfied by a review checkpoint")
 		}
 	})
+}
+
+func TestEditorStopGuard_ArcReviewInjectsConcreteSaveReviewHint(t *testing.T) {
+	s := newTestStore(t)
+	guard := NewEditorStopGuard(s, "对第 1 卷第 2 弧做弧级评审：必须调用 save_review，参数 chapter=10, scope=arc")
+
+	decision := guard(context.Background(), agentcore.StopInfo{
+		TurnIndex: 1,
+		Message:   agentcore.Message{StopReason: agentcore.StopReasonStop},
+	})
+
+	if decision.Allow || decision.Escalate {
+		t.Fatalf("first incomplete arc review stop should inject, got %#v", decision)
+	}
+	for _, want := range []string{"save_review", "scope=arc", "chapter=10", "弧级评审"} {
+		if !strings.Contains(decision.InjectMessage, want) {
+			t.Fatalf("InjectMessage missing %q: %s", want, decision.InjectMessage)
+		}
+	}
+}
+
+func TestEditorStopGuard_ArcSummaryInjectsConcreteSaveArcSummaryHint(t *testing.T) {
+	s := newTestStore(t)
+	guard := NewEditorStopGuard(s, "生成第 1 卷第 2 弧摘要：必须调用 save_arc_summary，参数 volume=1, arc=2")
+
+	decision := guard(context.Background(), agentcore.StopInfo{
+		TurnIndex: 1,
+		Message:   agentcore.Message{StopReason: agentcore.StopReasonStop},
+	})
+
+	if decision.Allow || decision.Escalate {
+		t.Fatalf("first incomplete arc summary stop should inject, got %#v", decision)
+	}
+	for _, want := range []string{"save_arc_summary", "volume=1", "arc=2", "弧摘要"} {
+		if !strings.Contains(decision.InjectMessage, want) {
+			t.Fatalf("InjectMessage missing %q: %s", want, decision.InjectMessage)
+		}
+	}
+}
+
+func TestEditorStopGuard_VolumeSummaryInjectsConcreteSaveVolumeSummaryHint(t *testing.T) {
+	s := newTestStore(t)
+	guard := NewEditorStopGuard(s, "生成第 1 卷卷摘要：必须调用 save_volume_summary，参数 volume=1")
+
+	decision := guard(context.Background(), agentcore.StopInfo{
+		TurnIndex: 1,
+		Message:   agentcore.Message{StopReason: agentcore.StopReasonStop},
+	})
+
+	if decision.Allow || decision.Escalate {
+		t.Fatalf("first incomplete volume summary stop should inject, got %#v", decision)
+	}
+	for _, want := range []string{"save_volume_summary", "volume=1", "卷摘要"} {
+		if !strings.Contains(decision.InjectMessage, want) {
+			t.Fatalf("InjectMessage missing %q: %s", want, decision.InjectMessage)
+		}
+	}
+}
+
+func TestArchitectStopGuard_ExpandArcInjectsConcreteSaveFoundationHint(t *testing.T) {
+	s := newTestStore(t)
+	guard := NewArchitectStopGuard(s, "展开第 6 卷第 3 弧：必须调用 save_foundation，参数 type=expand_arc, volume=6, arc=3")
+
+	decision := guard(context.Background(), agentcore.StopInfo{
+		TurnIndex: 1,
+		Message:   agentcore.Message{StopReason: agentcore.StopReasonStop},
+	})
+
+	if decision.Allow || decision.Escalate {
+		t.Fatalf("first incomplete expand_arc stop should inject, got %#v", decision)
+	}
+	for _, want := range []string{"save_foundation", "type=expand_arc", "volume=6", "arc=3", "terminal_tool=save_foundation"} {
+		if !strings.Contains(decision.InjectMessage, want) {
+			t.Fatalf("InjectMessage missing %q: %s", want, decision.InjectMessage)
+		}
+	}
 }

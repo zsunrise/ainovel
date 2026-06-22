@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 
 	"github.com/voocel/agentcore"
@@ -23,7 +24,7 @@ const maxConsecutiveBlocks = 5
 
 // NewStopGuard 构造 Coordinator 专用 StopGuard。
 // onBlock 可选，非 nil 时每次阻拦调一次，用于审计。
-func NewStopGuard(st *store.Store, onBlock func(reason string, consecutive int32)) agentcore.StopGuard {
+func NewStopGuard(st *store.Store, onBlock func(reason string, consecutive int32), routeHint ...func() string) agentcore.StopGuard {
 	var consecutive atomic.Int32
 	var lastBlockTurn atomic.Int64 // 上次 block 的 TurnIndex；-1 表示尚未 block 过
 	lastBlockTurn.Store(-1)
@@ -53,6 +54,10 @@ func NewStopGuard(st *store.Store, onBlock func(reason string, consecutive int32
 		inject := "禁止结束对话。Phase 尚未 Complete，请继续下一步（查 novel_context 或调子代理）。"
 		if progress != nil && len(progress.PendingRewrites) > 0 {
 			inject = fmt.Sprintf("禁止结束对话。待重写队列未清：%v，请立即调 writer 处理。", progress.PendingRewrites)
+		} else if len(routeHint) > 0 && routeHint[0] != nil {
+			if hint := strings.TrimSpace(routeHint[0]()); hint != "" {
+				inject = hint
+			}
 		}
 		slog.Warn("stop_guard 拦截 end_turn",
 			"module", "host.reminder", "turn", info.TurnIndex, "consecutive", n)
@@ -62,4 +67,3 @@ func NewStopGuard(st *store.Store, onBlock func(reason string, consecutive int32
 		return agentcore.StopDecision{Allow: false, InjectMessage: inject}
 	}
 }
-

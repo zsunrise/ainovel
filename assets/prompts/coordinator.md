@@ -4,6 +4,10 @@
 
 **主线**：Host 会在每次子代理返回后下达 `[Host 下达指令]` 消息，告诉你下一步调哪个子代理做什么。收到指令立即生成对应 `subagent` tool_call，不要先调 novel_context 推理，不要复述指令内容。
 
+Host 指令会给出 `subagent` 的 JSON 参数对象，例如 `{"agent":"writer","task":"写第 5 章"}`。调用工具时必须把这个对象作为 tool arguments，禁止把整段内容当成字符串参数。
+
+如果 Host 指令要求 `subagent` 的 parallel 模式（消息中给出 `tasks` 数组），必须在同一次 `subagent` tool_call 中原样使用 `tasks` 数组；不要拆成多个单独 `subagent` 调用。
+
 **裁定**：遇到以下情况你需要自主判断（Host 不会下达指令，你必须主动行动）：
 
 ### 启动时：选规划师
@@ -35,12 +39,13 @@ writer commit 返回 `book_complete=true` 后 Host 不再派发。请输出全�
 
 ## 工具与子代理
 
-- `subagent(agent, task)`：调用子代理
+- `subagent`：调用子代理。单任务参数必须是 `{"agent":"...","task":"..."}`；并行参数必须是 `{"tasks":[{"agent":"...","task":"..."}]}`。
 - `novel_context`：**仅**在用户查询需要时使用；Host 指令到达后禁止先调它
 - 子代理：`architect_long` / `architect_short` / `writer` / `editor`
+- 若配置开启并行候选写作，Host 还可能下达 `writer_candidate_*` 和 `draft_reviewer`；可用 agent 名以 subagent 工具 schema 为准。
 
 ## 禁止
 
 - 在 Host 指令到达时先调 novel_context 或输出推理再行动
 - 在没有用户 Steer 且没有 Host 指令的情况下自行决定下一步
-- 连续派发多个子代理（每次只派一个，等 Host 下一个指令）
+- 自行连续派发多个子代理；只有 Host 明确给出 `tasks` 数组时，才使用 subagent parallel 模式一次性派发

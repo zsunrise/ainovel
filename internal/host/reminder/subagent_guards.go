@@ -3,6 +3,7 @@ package reminder
 import (
 	"context"
 	"log/slog"
+	"regexp"
 	"strings"
 	"sync/atomic"
 
@@ -68,7 +69,7 @@ func newCheckpointDeltaGuard(st *store.Store, agentName string, requiredSteps []
 		}
 		slog.Warn("subagent stop_guard 拦截 end_turn",
 			"module", "host.reminder", "agent", agentName, "turn", info.TurnIndex, "consecutive", n)
-		return agentcore.StopDecision{Allow: false, InjectMessage: blockMsg}
+		return agentcore.StopDecision{Allow: false, InjectMessage: withTerminalToolMarker(blockMsg, requiredSteps)}
 	}
 }
 
@@ -80,8 +81,18 @@ func NewWriterStopGuard(st *store.Store) agentcore.StopGuard {
 	)
 }
 
-// NewArchitectStopGuard 要求 architect 本轮至少落盘一次 save_foundation。
-func NewArchitectStopGuard(st *store.Store) agentcore.StopGuard {
+// NewArchitectStopGuard 要求 architect 本轮落盘与任务匹配的 save_foundation 产物。
+func NewArchitectStopGuard(st *store.Store, task ...string) agentcore.StopGuard {
+	taskText := ""
+	if len(task) > 0 {
+		taskText = task[0]
+	}
+	if strings.Contains(taskText, "expand_arc") {
+		return newCheckpointDeltaGuard(st, "architect",
+			[]string{"expand_arc"},
+			expandArcBlockMessage(taskText),
+		)
+	}
 	return newCheckpointDeltaGuard(st, "architect",
 		[]string{
 			"premise", "outline", "layered_outline", "characters", "world_rules",
@@ -102,14 +113,85 @@ func NewEditorStopGuard(st *store.Store, task string) agentcore.StopGuard {
 	switch {
 	case strings.Contains(task, "save_volume_summary") || strings.Contains(task, "卷摘要"):
 		return newCheckpointDeltaGuard(st, "editor", []string{"volume_summary"},
-			"本次任务是生成卷摘要：你必须调用 save_volume_summary 落盘后才能结束，save_review 复核不算完成。")
+			volumeSummaryBlockMessage(task))
 	case strings.Contains(task, "save_arc_summary") || strings.Contains(task, "弧摘要"):
 		return newCheckpointDeltaGuard(st, "editor", []string{"arc_summary"},
-			"本次任务是生成弧摘要：你必须调用 save_arc_summary 落盘后才能结束，save_review 复核不算完成。")
+			arcSummaryBlockMessage(task))
+	case strings.Contains(task, "弧级评审") || strings.Contains(task, "scope=arc"):
+		return newCheckpointDeltaGuard(st, "editor", []string{"review"}, arcReviewBlockMessage(task))
 	default:
 		// 评审或临时任务：任一审阅/摘要落盘即可（保持既有宽松行为）。
 		return newCheckpointDeltaGuard(st, "editor",
 			[]string{"review", "arc_summary", "volume_summary"},
 			"你必须调用 save_review / save_arc_summary / save_volume_summary 之一落盘结果后才能结束。")
+	}
+}
+
+var taskChapterRe = regexp.MustCompile(`chapter\s*=\s*(\d+)`)
+var taskVolumeRe = regexp.MustCompile(`volume\s*=\s*(\d+)`)
+var taskArcRe = regexp.MustCompile(`arc\s*=\s*(\d+)`)
+
+func expandArcBlockMessage(task string) string {
+	volume := taskNumber(taskVolumeRe, task, "任务中给出的卷号")
+	arc := taskNumber(taskArcRe, task, "任务中给出的弧号")
+	return "本次任务是展开骨架弧：你必须调用 save_foundation 落盘后才能结束，参数必须包含 type=expand_arc, volume=" +
+		volume + ", arc=" + arc + ", content=<章节数组>。只调用 novel_context 或只输出文字不算完成。"
+}
+
+func arcReviewBlockMessage(task string) string {
+	chapter := "任务中给出的弧末章"
+	if m := taskChapterRe.FindStringSubmatch(task); len(m) == 2 {
+		chapter = m[1]
+	}
+	return "本次任务是弧级评审：你必须调用 save_review 落盘后才能结束，参数必须包含 scope=arc, chapter=" +
+		chapter + "。只调用 novel_context 或只输出文字不算完成。"
+}
+
+func arcSummaryBlockMessage(task string) string {
+	volume := taskNumber(taskVolumeRe, task, "任务中给出的卷号")
+	arc := taskNumber(taskArcRe, task, "任务中给出的弧号")
+	return "本次任务是生成弧摘要：你必须调用 save_arc_summary 落盘后才能结束，参数必须包含 volume=" +
+		volume + ", arc=" + arc + "。save_review 复核不算完成，只调用 novel_context 或只输出文字不算完成。"
+}
+
+func volumeSummaryBlockMessage(task string) string {
+	volume := taskNumber(taskVolumeRe, task, "任务中给出的卷号")
+	return "本次任务是生成卷摘要：你必须调用 save_volume_summary 落盘后才能结束，参数必须包含 volume=" +
+		volume + "。save_review 复核不算完成，只调用 novel_context 或只输出文字不算完成。"
+}
+
+func taskNumber(re *regexp.Regexp, task, fallback string) string {
+	if m := re.FindStringSubmatch(task); len(m) == 2 {
+		return m[1]
+	}
+	return fallback
+}
+
+func withTerminalToolMarker(message string, requiredSteps []string) string {
+	tool, ok := terminalToolForRequiredSteps(requiredSteps)
+	if !ok {
+		return message
+	}
+	return message + "\n\nterminal_tool=" + tool
+}
+
+func terminalToolForRequiredSteps(requiredSteps []string) (string, bool) {
+	if len(requiredSteps) != 1 {
+		return "", false
+	}
+	switch requiredSteps[0] {
+	case "commit":
+		return "commit_chapter", true
+	case "premise", "outline", "layered_outline", "characters", "world_rules",
+		"expand_arc", "append_volume", "update_compass", "complete_book":
+		return "save_foundation", true
+	case "review":
+		return "save_review", true
+	case "arc_summary":
+		return "save_arc_summary", true
+	case "volume_summary":
+		return "save_volume_summary", true
+	default:
+		return "", false
 	}
 }

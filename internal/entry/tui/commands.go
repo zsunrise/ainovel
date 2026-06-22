@@ -100,6 +100,20 @@ func commandRegistryInstance() commandRegistry {
 			},
 		},
 		{
+			Name:        "audit",
+			Group:       "analysis",
+			Usage:       "/audit",
+			Description: "合规敏感词扫描（已完成章节）",
+			AutoExecute: true,
+			Run: func(m Model, _ []string) (tea.Model, tea.Cmd) {
+				m.applyEvent(host.Event{
+					Time: time.Now(), Category: "SYSTEM", Summary: "正在执行合规扫描...", Level: "info",
+				})
+				m.refreshEventViewport()
+				return m, startAudit(m.runtime)
+			},
+		},
+		{
 			Name:        "import",
 			Group:       "writing",
 			Usage:       "/import <path> [from=N] [regex=...]",

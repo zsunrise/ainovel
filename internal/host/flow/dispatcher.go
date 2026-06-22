@@ -15,6 +15,7 @@ import (
 type Dispatcher struct {
 	coordinator *agentcore.Agent
 	store       *storepkg.Store
+	contest     ContestPolicy
 
 	enabled atomic.Bool // 由 Host 控制是否派发（启动完成前应关）
 
@@ -28,8 +29,8 @@ type Dispatcher struct {
 }
 
 // NewDispatcher 创建 Dispatcher。使用前需调用 Attach 订阅事件。
-func NewDispatcher(coordinator *agentcore.Agent, store *storepkg.Store) *Dispatcher {
-	d := &Dispatcher{coordinator: coordinator, store: store}
+func NewDispatcher(coordinator *agentcore.Agent, store *storepkg.Store, contest ContestPolicy) *Dispatcher {
+	d := &Dispatcher{coordinator: coordinator, store: store, contest: contest}
 	return d
 }
 
@@ -59,7 +60,7 @@ func (d *Dispatcher) handle(ev agentcore.Event) {
 
 // Dispatch 立即计算路由并下达指令；可被 Host 在特殊时机（如 Resume 后）主动调用。
 func (d *Dispatcher) Dispatch() {
-	state := LoadState(d.store)
+	state := LoadState(d.store, d.contest)
 	inst := Route(state)
 	if inst == nil {
 		return
@@ -70,7 +71,7 @@ func (d *Dispatcher) Dispatch() {
 	}
 	// Writer 任务：在派发同一刻把章节标为进行中，UI 右侧大纲立即反映"▸ 进行中"，
 	// 不用等 plan_chapter 真正执行（plan_chapter 会再调一次 StartChapter，幂等）。
-	if inst.Agent == "writer" && inst.Chapter > 0 && d.store != nil {
+	if inst.Chapter > 0 && d.store != nil {
 		if err := d.store.Progress.StartChapter(inst.Chapter); err != nil {
 			slog.Warn("flow router pre-mark in-progress failed", "module", "host.flow", "chapter", inst.Chapter, "err", err)
 		}
@@ -85,7 +86,7 @@ func (d *Dispatcher) Dispatch() {
 func (d *Dispatcher) dedupe(next *Instruction) bool {
 	d.lastMu.Lock()
 	defer d.lastMu.Unlock()
-	if d.lastSent != nil && d.lastSent.Agent == next.Agent && d.lastSent.Task == next.Task {
+	if d.lastSent != nil && instructionKey(d.lastSent) == instructionKey(next) {
 		return true
 	}
 	copy := *next
@@ -98,4 +99,18 @@ func (d *Dispatcher) ResetDedupe() {
 	d.lastMu.Lock()
 	defer d.lastMu.Unlock()
 	d.lastSent = nil
+}
+
+func instructionKey(i *Instruction) string {
+	if i == nil {
+		return ""
+	}
+	if len(i.Tasks) == 0 {
+		return i.Agent + "\x00" + i.Task
+	}
+	var key string
+	for _, task := range i.Tasks {
+		key += task.Agent + "\x00" + task.Task + "\x01"
+	}
+	return key
 }

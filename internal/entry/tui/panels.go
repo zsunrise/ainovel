@@ -477,6 +477,9 @@ func renderUsageSidebar(snap host.UISnapshot, width int) string {
 	if cost := formatCostUSD(snap.TotalCostUSD); cost != "" {
 		b.WriteString(renderField("费用", cost))
 	}
+	if budget := renderBudgetField(snap.TotalCostUSD, snap.BudgetUSD); budget != "" {
+		b.WriteString(budget)
+	}
 	if saved := formatCostUSD(snap.TotalSavedUSD); saved != "" {
 		b.WriteString(renderField("节省", saved))
 	}

@@ -2,9 +2,12 @@
   // 默认 provider/model。运行时 /model 切换不会自动回写这里。
   "provider": "openrouter",
   "model": "google/gemini-2.5-flash",
+  // 可选。支持 reasoning/thinking 的模型会显式使用该推理强度；
+  // openai-responses 留空时也会按 high 处理，避免走上游默认 medium。
+  "reasoning_effort": "high",
 
   // Provider 凭证库。key 自定义，用作 provider 字段引用。
-  // 已知 provider（openai/anthropic/gemini/openrouter/deepseek/qwen/glm/grok/mimo/ollama/bedrock）
+  // 已知 provider（openai/openai-responses/anthropic/gemini/openrouter/deepseek/qwen/glm/grok/mimo/ollama/bedrock）
   // 可省略 type；自定义代理必须显式声明 type 指明 API 协议。
   "providers": {
     "openrouter": {
@@ -17,6 +20,11 @@
       "api_key": "sk-ant-xxx",
       "models": ["claude-sonnet-4", "claude-opus-4"]
     },
+    "openai-responses": {
+      // 使用 OpenAI Responses API（/v1/responses），区别于 openai 兼容 Chat Completions。
+      "api_key": "sk-xxx",
+      "models": ["gpt-5.1"]
+    },
     "ollama": {
       // ollama / bedrock / 显式 type 的自定义代理可以省略 api_key
       "base_url": "http://localhost:11434",
@@ -27,6 +35,12 @@
       "api_key": "sk-xxx",
       "base_url": "https://proxy.example.com/v1",
       "models": ["gpt-5.5"]
+    },
+    "my-responses-proxy": {
+      "type": "openai-responses",
+      "api_key": "sk-xxx",
+      "base_url": "https://proxy.example.com/v1",
+      "models": ["gpt-5.1"]
     }
   },
 
@@ -36,17 +50,31 @@
   //   "writer": {
   //     "provider": "anthropic",
   //     "model": "claude-sonnet-4",
+  //     "reasoning_effort": "medium",
   //     "fallbacks": [{ "provider": "openrouter", "model": "google/gemini-3.0-pro" }]
   //   },
   //   "architect": { "provider": "openrouter", "model": "google/gemini-3.1-pro" }
   // },
 
-  // 写作风格：default / suspense / fantasy / romance。
-  "style": "default"
-
   // 可选。显式指定上下文压缩使用的窗口大小。省略 / 0 = 按模型名自动解析
   //（registry 命中用真实窗口，未命中兜底 200k）。配了就优先用：既能给 registry
   // 查不到的自定义模型指定真实窗口，也能把名义 1M 窗口钉在 300k 提前触发压缩，
   // 避免在注意力衰退区才压缩。仅影响压缩阈值，不改变 API 实际请求长度。
-  // "context_window": 300000
+  // "context_window": 300000,
+
+  // 可选。开启并行候选写作：多个 candidate writer 同章并发写稿，
+  // draft_reviewer 评审选优后，普通 writer 基于优胜稿修订并提交。
+  // persona 是高层创作画像，不建议写成“模仿某具体作者原文风格”。
+  // "writing_contest": {
+  //   "enabled": true,
+  //   "writers": [
+  //     { "id": "plot_weaver", "name": "结构推进型", "persona": "重视因果推进、伏笔回收和章节契约。" },
+  //     { "id": "hook_driver", "name": "强钩子型", "persona": "重视爽点、危机、反转和章末追读欲。" },
+  //     { "id": "character_heat", "name": "角色张力型", "persona": "重视人物欲望、关系拉扯和对话差异。" }
+  //   ],
+  //   "reviewer_persona": "优先选择最适合继续修订提交的一稿，不做平均融合。"
+  // },
+
+  // 写作风格：default / suspense / fantasy / romance。
+  "style": "default"
 }

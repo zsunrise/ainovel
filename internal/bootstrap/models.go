@@ -12,6 +12,7 @@ import (
 	"github.com/voocel/agentcore"
 	"github.com/voocel/agentcore/llm"
 	"github.com/voocel/ainovel-cli/internal/errs"
+	"github.com/voocel/litellm"
 )
 
 // 长输出 + 长 ctx 场景下，reasoning-aware provider（mimo / deepseek-r1 等）
@@ -37,24 +38,27 @@ type FailoverEvent struct {
 type FailoverReporter func(FailoverEvent)
 
 type modelTarget struct {
-	provider string
-	name     string
-	model    agentcore.ChatModel
+	provider     string
+	providerType string
+	name         string
+	model        agentcore.ChatModel
 }
 
 // SwappableModel 是可热切换的 ChatModel 包装器。
 // 已开始的请求继续使用旧实例；后续请求自动切到新实例。
 type SwappableModel struct {
 	*agentcore.SwappableModel
-	mu       sync.RWMutex
-	provider string
-	name     string
+	mu           sync.RWMutex
+	provider     string
+	providerType string
+	name         string
 }
 
-func NewSwappableModel(provider, name string, model agentcore.ChatModel) *SwappableModel {
+func NewSwappableModel(provider, providerType, name string, model agentcore.ChatModel) *SwappableModel {
 	return &SwappableModel{
 		SwappableModel: agentcore.NewSwappableModel(model),
 		provider:       provider,
+		providerType:   providerType,
 		name:           name,
 	}
 }
@@ -63,6 +67,12 @@ func (m *SwappableModel) ProviderName() string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.provider
+}
+
+func (m *SwappableModel) ProviderTypeName() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.providerType
 }
 
 func (m *SwappableModel) Info() llm.ModelInfo {
@@ -78,17 +88,15 @@ func (m *SwappableModel) Info() llm.ModelInfo {
 		}
 		return modelInfo
 	}
-	return llm.ModelInfo{
-		Name:     m.name,
-		Provider: m.provider,
-	}
+	return llm.ModelInfo{Name: m.name, Provider: m.provider}
 }
 
-func (m *SwappableModel) Swap(provider, name string, model agentcore.ChatModel) {
+func (m *SwappableModel) Swap(provider, providerType, name string, model agentcore.ChatModel) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.SwappableModel.Swap(model)
 	m.provider = provider
+	m.providerType = providerType
 	m.name = name
 }
 
@@ -96,6 +104,12 @@ func (m *SwappableModel) Current() (provider, name string) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.provider, m.name
+}
+
+func (m *SwappableModel) CurrentWithType() (provider, providerType, name string) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.provider, m.providerType, m.name
 }
 
 // ModelSet 持有按角色分配的模型实例，未配置的角色回退到默认模型。
@@ -170,13 +184,23 @@ func (ms *ModelSet) Swap(role, provider, model string) error {
 	if !ok {
 		return fmt.Errorf("provider %q is not configured: %w", provider, errs.ErrConfig)
 	}
-	next, err := createModelFromConfig(provider, model, pc, make(map[string]agentcore.ChatModel))
+	providerType, err := pc.ProviderType(provider)
+	if err != nil {
+		return fmt.Errorf("resolve provider type: %w", err)
+	}
+	var roleCfg *RoleConfig
+	if role != "" && role != "default" {
+		if rc, ok := ms.config.Roles[role]; ok {
+			roleCfg = &rc
+		}
+	}
+	next, err := createModelFromConfig(provider, model, pc, ms.config.reasoningEffortFor(provider, roleCfg), make(map[string]agentcore.ChatModel))
 	if err != nil {
 		return fmt.Errorf("切换模型失败: %w", err)
 	}
 
 	if role == "" || role == "default" {
-		ms.Default.Swap(provider, model, next)
+		ms.Default.Swap(provider, providerType, model, next)
 		return nil
 	}
 
@@ -185,10 +209,10 @@ func (ms *ModelSet) Swap(role, provider, model string) error {
 	}
 
 	if existing, ok := ms.models[role]; ok {
-		existing.Swap(provider, model, next)
+		existing.Swap(provider, providerType, model, next)
 		return nil
 	}
-	ms.models[role] = NewSwappableModel(provider, model, next)
+	ms.models[role] = NewSwappableModel(provider, providerType, model, next)
 	return nil
 }
 
@@ -208,13 +232,17 @@ func NewModelSet(cfg Config) (*ModelSet, error) {
 
 	// 创建默认模型
 	defaultPC := cfg.DefaultProviderConfig()
-	defaultModel, err := createModelFromConfig(cfg.Provider, cfg.ModelName, defaultPC, cache)
+	defaultProviderType, err := defaultPC.ProviderType(cfg.Provider)
+	if err != nil {
+		return nil, fmt.Errorf("default provider type: %w", err)
+	}
+	defaultModel, err := createModelFromConfig(cfg.Provider, cfg.ModelName, defaultPC, cfg.reasoningEffortFor(cfg.Provider, nil), cache)
 	if err != nil {
 		return nil, fmt.Errorf("default model: %w", err)
 	}
 
 	ms := &ModelSet{
-		Default:   NewSwappableModel(cfg.Provider, cfg.ModelName, defaultModel),
+		Default:   NewSwappableModel(cfg.Provider, defaultProviderType, cfg.ModelName, defaultModel),
 		models:    make(map[string]*SwappableModel),
 		fallbacks: make(map[string][]modelTarget),
 		config:    cfg,
@@ -226,11 +254,15 @@ func NewModelSet(cfg Config) (*ModelSet, error) {
 		if !ok {
 			return nil, fmt.Errorf("role %s references unknown provider %q: %w", role, rc.Provider, errs.ErrConfig)
 		}
-		m, err := createModelFromConfig(rc.Provider, rc.Model, pc, cache)
+		providerType, err := pc.ProviderType(rc.Provider)
+		if err != nil {
+			return nil, fmt.Errorf("role %s provider type: %w", role, err)
+		}
+		m, err := createModelFromConfig(rc.Provider, rc.Model, pc, cfg.reasoningEffortFor(rc.Provider, &rc), cache)
 		if err != nil {
 			return nil, fmt.Errorf("role %s model: %w", role, err)
 		}
-		ms.models[role] = NewSwappableModel(rc.Provider, rc.Model, m)
+		ms.models[role] = NewSwappableModel(rc.Provider, providerType, rc.Model, m)
 		slog.Info("角色模型分配", "module", "config", "role", role, "provider", rc.Provider, "model", rc.Model)
 		if len(rc.Fallbacks) == 0 {
 			continue
@@ -242,14 +274,19 @@ func NewModelSet(cfg Config) (*ModelSet, error) {
 			if !ok {
 				return nil, fmt.Errorf("role %s fallback references unknown provider %q: %w", role, fallback.Provider, errs.ErrConfig)
 			}
-			fm, err := createModelFromConfig(fallback.Provider, fallback.Model, fpc, cache)
+			fallbackProviderType, err := fpc.ProviderType(fallback.Provider)
+			if err != nil {
+				return nil, fmt.Errorf("role %s fallback %s provider type: %w", role, fallback.Provider, err)
+			}
+			fm, err := createModelFromConfig(fallback.Provider, fallback.Model, fpc, cfg.reasoningEffortFor(fallback.Provider, &rc), cache)
 			if err != nil {
 				return nil, fmt.Errorf("role %s fallback %s/%s: %w", role, fallback.Provider, fallback.Model, err)
 			}
 			targets = append(targets, modelTarget{
-				provider: fallback.Provider,
-				name:     fallback.Model,
-				model:    fm,
+				provider:     fallback.Provider,
+				providerType: fallbackProviderType,
+				name:         fallback.Model,
+				model:        fm,
 			})
 		}
 		ms.fallbacks[role] = targets
@@ -259,8 +296,8 @@ func NewModelSet(cfg Config) (*ModelSet, error) {
 }
 
 // createModelFromConfig 创建或复用 ChatModel 实例。
-func createModelFromConfig(providerKey, model string, pc ProviderConfig, cache map[string]agentcore.ChatModel) (agentcore.ChatModel, error) {
-	cacheKey := providerKey + "|" + model
+func createModelFromConfig(providerKey, model string, pc ProviderConfig, reasoningEffort string, cache map[string]agentcore.ChatModel) (agentcore.ChatModel, error) {
+	cacheKey := providerKey + "|" + model + "|" + strings.ToLower(strings.TrimSpace(reasoningEffort))
 	if m, ok := cache[cacheKey]; ok {
 		return m, nil
 	}
@@ -268,6 +305,16 @@ func createModelFromConfig(providerKey, model string, pc ProviderConfig, cache m
 	providerType, err := pc.ProviderType(providerKey)
 	if err != nil {
 		return nil, fmt.Errorf("解析 provider 类型失败: %w", err)
+	}
+
+	if providerType == providerTypeOpenAIResponses {
+		m, err := createOpenAIResponsesModel(providerKey, model, pc)
+		if err != nil {
+			return nil, err
+		}
+		m = withDefaultReasoning(m, reasoningEffort)
+		cache[cacheKey] = m
+		return m, nil
 	}
 
 	m, err := llm.NewModel(providerType, model,
@@ -278,8 +325,47 @@ func createModelFromConfig(providerKey, model string, pc ProviderConfig, cache m
 	if err != nil {
 		return nil, fmt.Errorf("provider %s (%s): %w: %w", providerKey, providerType, errs.ErrProvider, err)
 	}
-	cache[cacheKey] = m
-	return m, nil
+	wrapped := withDefaultReasoning(m, reasoningEffort)
+	cache[cacheKey] = wrapped
+	return wrapped, nil
+}
+
+func (c Config) reasoningEffortFor(provider string, role *RoleConfig) string {
+	if role != nil && strings.TrimSpace(role.ReasoningEffort) != "" {
+		return strings.ToLower(strings.TrimSpace(role.ReasoningEffort))
+	}
+	if strings.TrimSpace(c.ReasoningEffort) != "" {
+		return strings.ToLower(strings.TrimSpace(c.ReasoningEffort))
+	}
+	pc, ok := c.Providers[provider]
+	if !ok {
+		return ""
+	}
+	providerType, err := pc.ProviderType(provider)
+	if err == nil && providerType == providerTypeOpenAIResponses {
+		return "high"
+	}
+	return ""
+}
+
+func createOpenAIResponsesModel(providerKey, model string, pc ProviderConfig) (agentcore.ChatModel, error) {
+	resilience := litellm.DefaultResilienceConfig()
+	resilience.StreamIdleTimeout = streamIdleTimeout
+	openAIClient, err := litellm.NewWithProvider("openai", litellm.ProviderConfig{
+		APIKey:     pc.APIKey,
+		BaseURL:    pc.BaseURL,
+		Resilience: resilience,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("provider %s (%s/openai): %w: %w",
+			providerKey, providerTypeOpenAIResponses, errs.ErrProvider, err)
+	}
+	responsesClient, err := litellm.New(newOpenAIResponsesProvider(openAIClient))
+	if err != nil {
+		return nil, fmt.Errorf("provider %s (%s): %w: %w",
+			providerKey, providerTypeOpenAIResponses, errs.ErrProvider, err)
+	}
+	return llm.NewLiteLLMAdapter(model, responsesClient), nil
 }
 
 type failoverModel struct {
@@ -374,6 +460,13 @@ func (m *failoverModel) ProviderName() string {
 	return m.primary.ProviderName()
 }
 
+func (m *failoverModel) ProviderTypeName() string {
+	if m.primary == nil {
+		return ""
+	}
+	return m.primary.ProviderTypeName()
+}
+
 func (m *failoverModel) Info() llm.ModelInfo {
 	if m.primary == nil {
 		return llm.ModelInfo{}
@@ -385,11 +478,12 @@ func (m *failoverModel) currentTarget() modelTarget {
 	if m.primary == nil {
 		return modelTarget{}
 	}
-	provider, name := m.primary.Current()
+	provider, providerType, name := m.primary.CurrentWithType()
 	return modelTarget{
-		provider: provider,
-		name:     name,
-		model:    m.primary,
+		provider:     provider,
+		providerType: providerType,
+		name:         name,
+		model:        m.primary,
 	}
 }
 

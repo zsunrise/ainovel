@@ -11,6 +11,11 @@ import (
 	"github.com/voocel/ainovel-cli/internal/store"
 )
 
+const (
+	goldenChapterPassScore    = 85
+	goldenChapterRewriteScore = 70
+)
+
 // SaveReviewTool 保存 Editor 的审阅结果。
 type SaveReviewTool struct {
 	store *store.Store
@@ -91,7 +96,7 @@ func (t *SaveReviewTool) Execute(_ context.Context, args json.RawMessage) (json.
 		}
 		// 评分卡门禁
 		if finalVerdict == "accept" {
-			if gate := evaluateScorecardGate(r.Dimensions); gate != "" {
+			if gate := evaluateReviewGate(r); gate != "" {
 				if strings.Contains(gate, "rewrite") {
 					finalVerdict = "rewrite"
 				} else {
@@ -267,6 +272,41 @@ func evaluateScorecardGate(dimensions []domain.DimensionScore) string {
 	}
 	if len(polishIssues) > 0 {
 		return fmt.Sprintf("polish: 部分维度需打磨 %v", polishIssues)
+	}
+	return ""
+}
+
+// evaluateReviewGate 按 review 范围选择评分门禁；黄金三章先走更严章级门禁。
+func evaluateReviewGate(r domain.ReviewEntry) string {
+	if gate := evaluateGoldenChapterGate(r); gate != "" {
+		return gate
+	}
+	return evaluateScorecardGate(r.Dimensions)
+}
+
+// evaluateGoldenChapterGate 对前 3 章使用更严放行线：任何维度低于 85 都需打磨，
+// 任一维度低于 70 则重写，防止开篇弱钩子或审美粗糙被普通 pass 阈值放过。
+func evaluateGoldenChapterGate(r domain.ReviewEntry) string {
+	if r.Scope != "chapter" || !domain.IsGoldenChapter(r.Chapter) {
+		return ""
+	}
+	var rewriteIssues []string
+	var polishIssues []string
+	for _, dim := range r.Dimensions {
+		label := fmt.Sprintf("%s(%d)", dim.Dimension, dim.Score)
+		if dim.Score < goldenChapterRewriteScore {
+			rewriteIssues = append(rewriteIssues, label)
+			continue
+		}
+		if dim.Score < goldenChapterPassScore {
+			polishIssues = append(polishIssues, label)
+		}
+	}
+	if len(rewriteIssues) > 0 {
+		return fmt.Sprintf("rewrite: 黄金三章评分低于 %d %v", goldenChapterRewriteScore, rewriteIssues)
+	}
+	if len(polishIssues) > 0 {
+		return fmt.Sprintf("polish: 黄金三章评分未达 %d %v", goldenChapterPassScore, polishIssues)
 	}
 	return ""
 }

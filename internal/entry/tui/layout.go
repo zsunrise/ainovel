@@ -80,6 +80,21 @@ func formatCostUSD(usd float64) string {
 	return fmt.Sprintf("$%.2f", usd)
 }
 
+// renderBudgetField 渲染预算占用行："预算 42% · $4.20/$10.00"。
+// 颜色与上下文健康度同款渐变：<70% 绿、70-85% 黄（接近 host 告警阈值 80%）、>85% 红。
+// budget<=0（未启用）返回空。
+func renderBudgetField(cost, budget float64) string {
+	if budget <= 0 {
+		return ""
+	}
+	percent := cost / budget * 100
+	usage := lipgloss.NewStyle().Foreground(contextPercentColor(percent)).Bold(true).
+		Render(fmt.Sprintf("%.0f%%", percent)) +
+		contextUsageMetaStyle.Render(" · ") +
+		contextUsageMetaStyle.Render(fmt.Sprintf("$%.2f/$%.2f", cost, budget))
+	return fieldLabelStyle.Render("预算") + usage + "\n"
+}
+
 func formatNumber(n int) string {
 	if n == 0 {
 		return "0"

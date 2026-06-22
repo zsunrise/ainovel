@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/voocel/ainovel-cli/internal/domain"
 	"github.com/voocel/ainovel-cli/internal/store"
 )
 
@@ -175,4 +176,80 @@ func TestSaveReviewRejectsIssueWithoutEvidence(t *testing.T) {
 	if _, err := tool.Execute(context.Background(), args); err == nil || !strings.Contains(err.Error(), "issue evidence is required") {
 		t.Fatalf("expected issue evidence validation error, got %v", err)
 	}
+}
+
+func TestSaveReviewGoldenChapterAcceptBelowStrictGateEscalatesPolish(t *testing.T) {
+	s := store.NewStore(t.TempDir())
+	if err := s.Init(); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	if err := s.Progress.Init("test", 10); err != nil {
+		t.Fatalf("Progress.Init: %v", err)
+	}
+
+	tool := NewSaveReviewTool(s)
+	args, err := json.Marshal(map[string]any{
+		"chapter":    2,
+		"scope":      "chapter",
+		"dimensions": reviewDimensionsWithScore(84),
+		"issues":     []map[string]any{},
+		"verdict":    "accept",
+		"summary":    "黄金三章基本可读，但未达到更严放行线。",
+	})
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+
+	raw, err := tool.Execute(context.Background(), args)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	var out struct {
+		FinalVerdict     string `json:"final_verdict"`
+		EscalationReason string `json:"escalation_reason"`
+		AffectedChapters []int  `json:"affected_chapters"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if out.FinalVerdict != "polish" {
+		t.Fatalf("final_verdict = %q, want polish", out.FinalVerdict)
+	}
+	if !strings.Contains(out.EscalationReason, "黄金三章") {
+		t.Fatalf("escalation_reason = %q, want 黄金三章", out.EscalationReason)
+	}
+	if len(out.AffectedChapters) != 1 || out.AffectedChapters[0] != 2 {
+		t.Fatalf("affected_chapters = %+v, want [2]", out.AffectedChapters)
+	}
+	progress, err := s.Progress.Load()
+	if err != nil {
+		t.Fatalf("Progress.Load: %v", err)
+	}
+	if progress.Flow != domain.FlowPolishing {
+		t.Fatalf("progress.Flow = %q, want %q", progress.Flow, domain.FlowPolishing)
+	}
+	if len(progress.PendingRewrites) != 1 || progress.PendingRewrites[0] != 2 {
+		t.Fatalf("PendingRewrites = %+v, want [2]", progress.PendingRewrites)
+	}
+}
+
+func reviewDimensionsWithScore(score int) []map[string]any {
+	verdict := "pass"
+	if score < 80 {
+		verdict = "warning"
+	}
+	if score < 60 {
+		verdict = "fail"
+	}
+	dimensions := []string{"consistency", "character", "pacing", "continuity", "foreshadow", "hook", "aesthetic"}
+	out := make([]map[string]any, 0, len(dimensions))
+	for _, dimension := range dimensions {
+		out = append(out, map[string]any{
+			"dimension": dimension,
+			"score":     score,
+			"verdict":   verdict,
+			"comment":   "测试评分",
+		})
+	}
+	return out
 }

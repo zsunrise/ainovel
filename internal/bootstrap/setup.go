@@ -41,6 +41,7 @@ var setupProviders = []setupProvider{
 	{name: "anthropic", label: "Anthropic"},
 	{name: "gemini", label: "Gemini"},
 	{name: "openai", label: "OpenAI"},
+	{name: providerTypeOpenAIResponses, label: "OpenAI Responses"},
 	{name: "deepseek", label: "DeepSeek"},
 	{name: "qwen", label: "Qwen"},
 	{name: "glm", label: "GLM"},
@@ -123,13 +124,7 @@ func RunSetup() (Config, error) {
 	}
 	printStepDone("Model", modelName)
 
-	cfg := Config{
-		Provider:  providerName,
-		ModelName: modelName,
-		Providers: map[string]ProviderConfig{providerName: pc},
-		Roles:     map[string]RoleConfig{},
-		Style:     "default",
-	}
+	cfg := newSetupConfig(providerName, modelName, pc)
 
 	// 保存
 	path := DefaultConfigPath()
@@ -150,6 +145,19 @@ func RunSetup() (Config, error) {
 	return cfg, nil
 }
 
+// newSetupConfig 构造首次引导实际写入的配置文件内容。
+func newSetupConfig(providerName, modelName string, pc ProviderConfig) Config {
+	return Config{
+		Provider:        providerName,
+		ModelName:       modelName,
+		ReasoningEffort: "high",
+		Providers:       map[string]ProviderConfig{providerName: pc},
+		Roles:           map[string]RoleConfig{},
+		Style:           "default",
+		WritingContest:  DefaultWritingContestConfig(),
+	}
+}
+
 func saveExampleConfig() {
 	dir, err := configDir()
 	if err != nil {
@@ -159,6 +167,7 @@ func saveExampleConfig() {
   // 默认 provider（指向 providers 中的 key）和模型
   "provider": "openrouter",
   "model": "google/gemini-2.5-flash",
+  "reasoning_effort": "high",
 
   // Provider 凭证库
   "providers": {
@@ -175,6 +184,11 @@ func saveExampleConfig() {
       "api_key": "",
       "models": ["gemini-2.5-flash", "gemini-2.5-pro"]
     },
+    "openai-responses": {
+      // 使用 OpenAI Responses API（/v1/responses），区别于 openai 兼容 Chat Completions。
+      "api_key": "",
+      "models": ["gpt-5.1"]
+    },
     "ollama": {
       "base_url": "http://localhost:11434",
       "models": ["qwen3:14b"]
@@ -187,6 +201,7 @@ func saveExampleConfig() {
     //   "type": "openai",
     //   "api_key": "sk-xxx", // 可选：若代理不需要认证可省略
     //   "base_url": "https://proxy.example.com/v1"
+    //   // 若代理提供 OpenAI Responses API，可改为 "type": "openai-responses"
     // }
   },
 
@@ -195,6 +210,7 @@ func saveExampleConfig() {
   //   "writer": {
   //     "provider": "anthropic",
   //     "model": "claude-sonnet-4",
+  //     "reasoning_effort": "medium",
   //     "fallbacks": [
   //       {
   //         "provider": "openrouter",
@@ -215,16 +231,28 @@ func saveExampleConfig() {
   //     "model": "google/gemini-2.5-flash"
   //   }
   // },
-
-  "style": "default"
-
   // 上下文窗口默认由模型名自动解析（见 ~/.ainovel/models-cache.json，每 24h 从
   // OpenRouter 刷新）。自定义代理 / 未登记模型兜底为 200k。
   //
   // 可选：显式指定上下文压缩使用的窗口。配了就优先用——可给 registry 查不到的
   // 自定义模型指定真实窗口，或把大窗口模型钉在更小值上提前触发压缩（1M 名义窗口
   // 在 200k+ 通常已注意力衰退）。仅影响压缩阈值，不改变 LLM API 实际请求长度。
-  // "context_window": 300000
+  // "context_window": 300000,
+
+  // 可选。开启并行候选写作：多个 candidate writer 同章并发写稿，
+  // draft_reviewer 评审选优后，普通 writer 基于优胜稿修订并提交。
+  // persona 是高层创作画像，不建议写成“模仿某具体作者原文风格”。
+  // "writing_contest": {
+  //   "enabled": true,
+  //   "writers": [
+  //     { "id": "plot_weaver", "name": "结构推进型", "persona": "重视因果推进、伏笔回收和章节契约。" },
+  //     { "id": "hook_driver", "name": "强钩子型", "persona": "重视爽点、危机、反转和章末追读欲。" },
+  //     { "id": "character_heat", "name": "角色张力型", "persona": "重视人物欲望、关系拉扯和对话差异。" }
+  //   ],
+  //   "reviewer_persona": "优先选择最适合继续修订提交的一稿，不做平均融合。"
+  // },
+
+  "style": "default"
 }
 `
 	_ = os.WriteFile(filepath.Join(dir, "config.example.jsonc"), []byte(example), 0o644)
@@ -266,6 +294,7 @@ func runProviderSelect() (setupProvider, error) {
 
 var apiTypeOptions = []setupProvider{
 	{name: "openai", label: "OpenAI 兼容"},
+	{name: providerTypeOpenAIResponses, label: "OpenAI Responses"},
 	{name: "anthropic", label: "Anthropic 兼容"},
 	{name: "gemini", label: "Gemini 兼容"},
 }

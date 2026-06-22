@@ -24,6 +24,10 @@ profile.cov
 go.work
 go.work.sum
 
+# Local Go cache directories used by this workspace
+.gocache/
+.gomodcache/
+
 # env file
 .env
 

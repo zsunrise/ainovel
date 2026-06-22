@@ -292,6 +292,12 @@ func (s *WorldStore) HasArcReview(chapter int) bool {
 	return err == nil && rv != nil && rv.Scope == "arc"
 }
 
+// HasChapterReview 检查指定章节是否已保存 scope=chapter 的章级评审。
+func (s *WorldStore) HasChapterReview(chapter int) bool {
+	rv, err := s.LoadReview(chapter)
+	return err == nil && rv != nil && rv.Scope == "chapter"
+}
+
 // LoadReview 读取章节审阅结果。
 func (s *WorldStore) LoadReview(chapter int) (*domain.ReviewEntry, error) {
 	var r domain.ReviewEntry
@@ -317,6 +323,14 @@ func (s *WorldStore) LoadLastReview(fromChapter int) (*domain.ReviewEntry, error
 		return &r, nil
 	}
 	return nil, nil
+}
+
+// ── 合规报告 ──
+
+// SaveComplianceReport 落盘合规扫描报告。参数为 any：报告类型属于 audit 包，
+// store 不反向依赖它（与 audit → store 的单向依赖保持一致）。
+func (s *WorldStore) SaveComplianceReport(v any) error {
+	return s.io.WriteJSON("meta/compliance_report.json", v)
 }
 
 // ── render helpers ──

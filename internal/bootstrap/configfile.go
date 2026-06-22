@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/voocel/ainovel-cli/internal/domain"
 )
 
 const configDirName = ".ainovel"
@@ -101,11 +103,20 @@ func mergeConfig(base, overlay Config) Config {
 	if overlay.ModelName != "" {
 		base.ModelName = overlay.ModelName
 	}
+	if overlay.ReasoningEffort != "" {
+		base.ReasoningEffort = overlay.ReasoningEffort
+	}
 	if overlay.Style != "" {
 		base.Style = overlay.Style
 	}
 	if overlay.ContextWindow > 0 {
 		base.ContextWindow = overlay.ContextWindow
+	}
+	if overlay.BudgetUSD > 0 {
+		base.BudgetUSD = overlay.BudgetUSD
+	}
+	if hasWritingContestOverlay(overlay.WritingContest) {
+		base.WritingContest = overlay.WritingContest
 	}
 
 	// Providers: overlay 的 key 覆盖 base 同名 key
@@ -144,6 +155,9 @@ func mergeConfig(base, overlay Config) Config {
 			if v.Model != "" {
 				existing.Model = v.Model
 			}
+			if v.ReasoningEffort != "" {
+				existing.ReasoningEffort = v.ReasoningEffort
+			}
 			if len(v.Fallbacks) > 0 {
 				existing.Fallbacks = append([]ModelRef(nil), v.Fallbacks...)
 			}
@@ -152,6 +166,11 @@ func mergeConfig(base, overlay Config) Config {
 	}
 
 	return base
+}
+
+// hasWritingContestOverlay 判断配置层是否显式提供了候选写作配置。
+func hasWritingContestOverlay(contest domain.WritingContestConfig) bool {
+	return contest.Enabled || len(contest.Writers) > 0 || contest.ReviewerPersona != ""
 }
 
 // stripJSONComments 去除 JSON 中的 // 行注释，跟踪引号状态避免误删字符串内容。

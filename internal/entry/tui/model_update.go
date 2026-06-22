@@ -502,6 +502,23 @@ func (m Model) handleRuntimeMsg(msg tea.Msg) (tea.Model, tea.Cmd, bool) {
 		}
 		m.refreshEventViewport()
 		return m, nil, true
+	case auditDoneMsg:
+		if msg.err != nil {
+			m.applyEvent(host.Event{
+				Time: time.Now(), Category: "ERROR", Summary: "合规扫描失败：" + msg.err.Error(), Level: "error",
+			})
+		} else if msg.report != nil {
+			summary, detail := formatAuditResult(msg.report)
+			level := "success"
+			if !msg.report.Clean() {
+				level = "warn"
+			}
+			m.applyEvent(host.Event{
+				Time: time.Now(), Category: "SYSTEM", Summary: summary, Detail: detail, Level: level,
+			})
+		}
+		m.refreshEventViewport()
+		return m, nil, true
 	case startResultMsg:
 		next, cmd := m.handleStartResultMsg(msg)
 		return next, cmd, true

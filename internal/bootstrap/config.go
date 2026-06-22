@@ -4,9 +4,11 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/voocel/agentcore/llm"
+	"github.com/voocel/ainovel-cli/internal/domain"
 	"github.com/voocel/ainovel-cli/internal/errs"
 	"github.com/voocel/ainovel-cli/internal/models"
 	"github.com/voocel/ainovel-cli/internal/utils"
@@ -75,6 +77,9 @@ func (pc ProviderConfig) ProviderType(name string) (string, error) {
 	if pc.Type != "" {
 		return pc.Type, nil
 	}
+	if name == providerTypeOpenAIResponses {
+		return providerTypeOpenAIResponses, nil
+	}
 	if llm.IsProviderRegistered(name) {
 		return name, nil
 	}
@@ -89,9 +94,10 @@ type ModelRef struct {
 
 // RoleConfig 定义单个角色的模型覆盖。
 type RoleConfig struct {
-	Provider  string     `json:"provider"`            // 主 provider 名称（Providers map 中的 key）
-	Model     string     `json:"model"`               // 主模型名（原样透传，不做任何解析）
-	Fallbacks []ModelRef `json:"fallbacks,omitempty"` // 显式备用 provider/model 列表
+	Provider        string     `json:"provider"`                   // 主 provider 名称（Providers map 中的 key）
+	Model           string     `json:"model"`                      // 主模型名（原样透传，不做任何解析）
+	ReasoningEffort string     `json:"reasoning_effort,omitempty"` // 可选：覆盖该角色的推理强度
+	Fallbacks       []ModelRef `json:"fallbacks,omitempty"`        // 显式备用 provider/model 列表
 }
 
 // knownRoles 支持的角色名。
@@ -111,6 +117,10 @@ type Config struct {
 	Provider  string `json:"provider"` // 默认 provider（Providers map 中的 key）
 	ModelName string `json:"model"`    // 默认模型名
 
+	// ReasoningEffort 控制支持 reasoning/thinking 的模型推理强度。
+	// 可选值：off/none/low/medium/high/xhigh；留空时 openai-responses 默认 high。
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+
 	// Provider 凭证库
 	Providers map[string]ProviderConfig `json:"providers,omitempty"`
 
@@ -120,12 +130,20 @@ type Config struct {
 	// 创作参数
 	Style string `json:"style,omitempty"`
 
+	// WritingContest 开启后会并发生成多个候选稿，再评审选优后提交。
+	WritingContest domain.WritingContestConfig `json:"writing_contest,omitempty"`
+
 	// ContextWindow 上下文压缩使用的窗口大小。留空（0）时按模型名自动解析：
 	// registry 命中用模型真实窗口，未命中兜底 DefaultContextWindow。
 	// 显式配置则优先生效——用于给 registry 查不到的自定义模型指定真实窗口，
 	// 或把大窗口模型钉在更小的值上提前触发压缩（1M 名义窗口在 200k+ 通常已注意力衰退）。
 	// 仅影响压缩阈值，不改变 LLM API 实际请求长度；配置值由用户自负其责。
 	ContextWindow int `json:"context_window,omitempty"`
+
+	// BudgetUSD 本书累计成本预算（美元，跨会话累计，对应 meta/usage.json 的口径）。
+	// > 0 时启用预算闸门：达 80% 发一次告警，达 100% 自动暂停创作一次；
+	// 暂停后手动继续视为接受超支，本次进程内不再自动暂停。0 或缺省 = 不限。
+	BudgetUSD float64 `json:"budget_usd,omitempty"`
 }
 
 // ValidateBase 校验基础配置。
@@ -163,6 +181,15 @@ func (c *Config) ValidateBase() error {
 			return err
 		}
 	}
+	if err := validateWritingContest(c.WritingContest); err != nil {
+		return err
+	}
+	if c.BudgetUSD < 0 {
+		return fmt.Errorf("budget_usd must be >= 0: %w", errs.ErrConfig)
+	}
+	if err := validateReasoningEffort("reasoning_effort", c.ReasoningEffort); err != nil {
+		return err
+	}
 
 	// 校验角色覆盖
 	for role, rc := range c.Roles {
@@ -177,6 +204,9 @@ func (c *Config) ValidateBase() error {
 		}
 		if !knownRoles[role] {
 			return fmt.Errorf("unknown role %q in roles config (valid: coordinator/architect/writer/editor): %w", role, errs.ErrConfig)
+		}
+		if err := validateReasoningEffort(fmt.Sprintf("role %q reasoning_effort", role), rc.ReasoningEffort); err != nil {
+			return err
 		}
 		if rc.Provider == "" || rc.Model == "" {
 			return fmt.Errorf("role %q must have both provider and model: %w", role, errs.ErrConfig)
@@ -206,6 +236,19 @@ func (c *Config) ValidateBase() error {
 	return nil
 }
 
+func validateReasoningEffort(name, value string) error {
+	value = strings.ToLower(strings.TrimSpace(value))
+	if value == "" {
+		return nil
+	}
+	switch value {
+	case "off", "none", "low", "medium", "high", "xhigh":
+		return nil
+	default:
+		return fmt.Errorf("%s must be one of off/none/low/medium/high/xhigh: %w", name, errs.ErrConfig)
+	}
+}
+
 func validateProviderConfigText(name string, pc ProviderConfig) error {
 	fields := []struct {
 		label string
@@ -224,6 +267,47 @@ func validateProviderConfigText(name string, pc ProviderConfig) error {
 		if err := validateConfigText(fmt.Sprintf("provider %q models[%d]", name, i), model); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+var writingContestIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+
+func validateWritingContest(contest domain.WritingContestConfig) error {
+	if !contest.Enabled {
+		return nil
+	}
+	if len(contest.Writers) < 2 {
+		return fmt.Errorf("writing_contest requires at least 2 writers when enabled: %w", errs.ErrConfig)
+	}
+	if len(contest.Writers) > 4 {
+		return fmt.Errorf("writing_contest supports at most 4 writers: %w", errs.ErrConfig)
+	}
+	seen := make(map[string]struct{}, len(contest.Writers))
+	for i, writer := range contest.Writers {
+		if !writingContestIDRe.MatchString(writer.ID) {
+			return fmt.Errorf("writing_contest.writers[%d].id %q must match %s: %w",
+				i, writer.ID, writingContestIDRe.String(), errs.ErrConfig)
+		}
+		if strings.TrimSpace(writer.Persona) == "" {
+			return fmt.Errorf("writing_contest.writers[%d].persona is required: %w", i, errs.ErrConfig)
+		}
+		if _, ok := seen[writer.ID]; ok {
+			return fmt.Errorf("duplicate writing_contest writer id %q: %w", writer.ID, errs.ErrConfig)
+		}
+		seen[writer.ID] = struct{}{}
+		if err := validateConfigText(fmt.Sprintf("writing_contest.writers[%d].id", i), writer.ID); err != nil {
+			return err
+		}
+		if err := validateConfigText(fmt.Sprintf("writing_contest.writers[%d].name", i), writer.Name); err != nil {
+			return err
+		}
+		if err := validateConfigText(fmt.Sprintf("writing_contest.writers[%d].persona", i), writer.Persona); err != nil {
+			return err
+		}
+	}
+	if err := validateConfigText("writing_contest.reviewer_persona", contest.ReviewerPersona); err != nil {
+		return err
 	}
 	return nil
 }
@@ -256,6 +340,46 @@ func (c *Config) FillDefaults() {
 	}
 	if c.Style == "" {
 		c.Style = "default"
+	}
+	if c.WritingContest.Enabled {
+		defaults := DefaultWritingContestConfig()
+		if len(c.WritingContest.Writers) == 0 {
+			c.WritingContest.Writers = defaults.Writers
+		}
+		if c.WritingContest.ReviewerPersona == "" {
+			c.WritingContest.ReviewerPersona = defaults.ReviewerPersona
+		}
+	}
+}
+
+// DefaultWritingContestConfig returns the enabled setup-time contest defaults.
+func DefaultWritingContestConfig() domain.WritingContestConfig {
+	return domain.WritingContestConfig{
+		Enabled:         true,
+		Writers:         DefaultWritingContestWriters(),
+		ReviewerPersona: "优先选择最适合继续修订提交的一稿，不做平均融合。",
+	}
+}
+
+// DefaultWritingContestWriters returns safe built-in writer personas.
+// 这些是高层创作画像，不要求模型模仿任何具体作者。
+func DefaultWritingContestWriters() []domain.WriterPersona {
+	return []domain.WriterPersona{
+		{
+			ID:      "plot_weaver",
+			Name:    "结构推进型",
+			Persona: "重视章节契约、因果推进和伏笔回收，优先保证主线清晰、信息释放稳。",
+		},
+		{
+			ID:      "hook_driver",
+			Name:    "强钩子型",
+			Persona: "重视爽点、危机、反转和章末追读欲，开头快进冲突，结尾留下明确悬念。",
+		},
+		{
+			ID:      "character_heat",
+			Name:    "角色张力型",
+			Persona: "重视人物欲望、关系拉扯和对话差异，用行动选择推动情绪变化。",
+		},
 	}
 }
 

@@ -21,6 +21,9 @@ var stylesFS embed.FS
 //go:embed rules
 var rulesFS embed.FS
 
+//go:embed audit/*.txt
+var auditFS embed.FS
+
 // Prompts 表示嵌入的提示词集合。
 type Prompts struct {
 	Coordinator      string
@@ -42,6 +45,9 @@ type Bundle struct {
 	// RulesFS 是 assets/rules 子树（包含 default.md 与 genres/）。
 	// 调用方传给 rules.Load 作为内置规则来源。
 	RulesFS fs.FS
+	// AuditFS 是 assets/audit 子树（包含 default.txt 内置合规词表）。
+	// 调用方传给 audit.LoadWordlist 作为内置词表来源。
+	AuditFS fs.FS
 }
 
 // Load 返回指定风格对应的资源集合。
@@ -51,7 +57,17 @@ func Load(style string) Bundle {
 		Prompts:    loadPrompts(),
 		Styles:     loadStyles(),
 		RulesFS:    loadRulesFS(),
+		AuditFS:    loadAuditFS(),
 	}
+}
+
+// loadAuditFS 返回 assets/audit 的子文件系统；失败返回 nil，audit 包据此跳过内置词表。
+func loadAuditFS() fs.FS {
+	sub, err := fs.Sub(auditFS, "audit")
+	if err != nil {
+		return nil
+	}
+	return sub
 }
 
 // loadRulesFS 返回 assets/rules 的子文件系统；根目录直接包含 default.md 与 genres/。

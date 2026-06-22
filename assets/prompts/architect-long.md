@@ -151,6 +151,7 @@ JSON 数组，每条含：category、rule、boundary。
 2. 根据弧 goal + 前文发展 + 角色当前状态，设计详细章节
 3. 实际章数可偏离 estimated_chapters，但保持节奏密度
 4. 调 `save_foundation(type="expand_arc", volume=V, arc=A, content=<章节数组>)`
+   - volume / arc 必须使用任务中给出的 V/A，不要自行改卷弧号
    - 章节不需要 chapter 字段（系统自动编号）
    - 每章需要：title、core_event、hook、scenes
 

@@ -84,6 +84,7 @@ type UISnapshot struct {
 	TotalCacheWriteTokens int
 	TotalCostUSD          float64
 	TotalSavedUSD         float64 // 因 CacheRead 命中省下的美元（相对全按非缓存输入价计费）
+	BudgetUSD             float64 // 成本预算（来自配置 budget_usd）；0 = 未启用预算闸门
 
 	// 缓存诊断
 	OverallCacheCapable    bool // 至少一个 role 跑过支持 prompt cache 的模型（区分"未启用"和"0% 命中"）

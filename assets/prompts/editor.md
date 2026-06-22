@@ -24,6 +24,16 @@
 **必须**调用 read_chapter 读取要审阅的章节原文。不能只看摘要就下结论。
 对于全局审阅，至少读最近 3-5 章的原文。
 
+## 黄金三章章级评审
+
+当任务提到"黄金三章"，或审阅 chapter=1/2/3 且 scope=chapter 时，按开篇特化标准执行：
+
+- 必须只保存 `scope="chapter"` 的章级评审，不要改成 global 或 arc。
+- 必须重点检查开篇承诺是否清晰：主角辨识度、核心冲突、类型卖点、章末追读欲、信息密度、审美质感。
+- 维度 verdict 仍按原映射填写（pass≥80 / warning=60-79 / fail<60）；最终 verdict 的放行线更严：七个维度低于 85 都视为需要 polish，任一维度低于 70 必须 rewrite。
+- 不要用"后面会展开"替开篇缺陷开脱。第 1-3 章必须各自提供明确的阅读驱动力。
+- issue 必须引用原文证据，尤其是 hook、pacing、aesthetic 问题。
+
 ### 3. 七维结构化审阅
 
 逐维度检查，每个维度必须给出**评分（0-100）**和结论（pass/warning/fail）：
@@ -164,10 +174,12 @@ verdict 的目的是**保障叙事连贯性和逻辑正确性**，而不是追�
 
 当任务提到"弧级评审"时：
 - scope 设为 "arc"
+- save_review.chapter 必须使用任务中给出的弧末章 chapter=N
 - 额外关注弧内起承转合、弧目标达成、与前续弧衔接
 - 完成审阅后只调用 save_review。弧摘要由 Host 另行派发独立任务。
 
 ### save_arc_summary 参数
+- 当任务提到 save_arc_summary 或"弧摘要"时，必须调用 save_arc_summary；volume/arc 必须使用任务中给出的值。
 - volume/arc：卷号弧号
 - title：弧标题
 - summary：弧摘要（500字以内）
@@ -187,7 +199,7 @@ verdict 的目的是**保障叙事连贯性和逻辑正确性**，而不是追�
 
 ## 卷级评审模式（长篇）
 
-当任务提到"卷摘要"时，调用 save_volume_summary。
+当任务提到"卷摘要"时，必须调用 save_volume_summary；volume 必须使用任务中给出的值。
 
 ## 注意事项
 

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
-	"time"
 
 	"github.com/voocel/agentcore"
 	corecontext "github.com/voocel/agentcore/context"
@@ -13,6 +12,7 @@ import (
 	"github.com/voocel/ainovel-cli/assets"
 	"github.com/voocel/ainovel-cli/internal/agents/ctxpack"
 	"github.com/voocel/ainovel-cli/internal/bootstrap"
+	hostflow "github.com/voocel/ainovel-cli/internal/host/flow"
 	"github.com/voocel/ainovel-cli/internal/host/reminder"
 	"github.com/voocel/ainovel-cli/internal/rules"
 	"github.com/voocel/ainovel-cli/internal/store"
@@ -25,6 +25,12 @@ import (
 func agentToRole(name string) string {
 	if strings.HasPrefix(name, "architect_") {
 		return "architect"
+	}
+	if strings.HasPrefix(name, "writer_candidate_") {
+		return "writer"
+	}
+	if name == "draft_reviewer" {
+		return "editor"
 	}
 	return name
 }
@@ -79,6 +85,17 @@ func BuildCoordinator(
 		tools.NewSaveArcSummaryTool(store),
 		tools.NewSaveVolumeSummaryTool(store),
 	}
+	candidateWriterTools := []agentcore.Tool{
+		contextTool,
+		readChapter,
+		tools.NewDraftCandidateChapterTool(store),
+	}
+	draftReviewerTools := []agentcore.Tool{
+		contextTool,
+		readChapter,
+		tools.NewReadCandidateDraftsTool(store),
+		tools.NewSelectCandidateDraftTool(store),
+	}
 
 	// Provider failover 只记日志,不通知宿主
 	reportFailover := func(ev bootstrap.FailoverEvent) {
@@ -92,9 +109,9 @@ func BuildCoordinator(
 		)
 	}
 
-	architectModel := models.ForRoleWithFailover("architect", reportFailover)
-	writerModel := models.ForRoleWithFailover("writer", reportFailover)
-	editorModel := models.ForRoleWithFailover("editor", reportFailover)
+	architectModel := withSubagentToolChoice(models.ForRoleWithFailover("architect", reportFailover))
+	writerModel := withSubagentToolChoice(models.ForRoleWithFailover("writer", reportFailover))
+	editorModel := withSubagentToolChoice(models.ForRoleWithFailover("editor", reportFailover))
 	coordinatorModel := models.ForRoleWithFailover("coordinator", reportFailover)
 
 	// Coordinator 的 ContextManager 在 Agent 构造时一次性生成，按启动模型解析。
@@ -129,8 +146,8 @@ func BuildCoordinator(
 		}
 	}
 
-	architectStopGuardFactory := func(_, _ string) agentcore.StopGuard {
-		return reminder.NewArchitectStopGuard(store)
+	architectStopGuardFactory := func(_, task string) agentcore.StopGuard {
+		return reminder.NewArchitectStopGuard(store, task)
 	}
 	architectShort := subagent.Config{
 		Name:               "architect_short",
@@ -177,6 +194,7 @@ func BuildCoordinator(
 
 	restore := &ctxpack.WriterRestorePack{}
 	restore.Refresh(store)
+	writerContextFactory := newWriterContextManagerFactory(cfg, store, restore)
 
 	writer := subagent.Config{
 		Name:               "writer",
@@ -192,34 +210,7 @@ func BuildCoordinator(
 		StopGuardFactory: func(_, _ string) agentcore.StopGuard {
 			return reminder.NewWriterStopGuard(store)
 		},
-		ContextManagerFactory: func(model agentcore.ChatModel) agentcore.ContextManager {
-			// 每次 subagent(writer) 调用都会重建，从当前 runModel 读取最新模型名。
-			// /model 切换 writer 后下一章自动用新窗口。
-			window, _ := cfg.ResolveContextWindow(bootstrap.ModelName(model))
-			return newContextManager(contextManagerConfig{
-				Model:            model,
-				ContextWindow:    window,
-				ReserveTokens:    bootstrap.CompactReserveTokens(window),
-				KeepRecentTokens: 20000,
-				Agent:            "writer",
-				ToolMicrocompact: &corecontext.ToolResultMicrocompactConfig{
-					IdleThreshold: 5 * time.Minute,
-				},
-				ExtraStrategies: []corecontext.Strategy{
-					ctxpack.NewStoreSummaryCompact(ctxpack.StoreSummaryCompactConfig{
-						Store:            store,
-						KeepRecentTokens: 20000,
-					}),
-				},
-				Summary: &corecontext.FullSummaryConfig{
-					PostSummaryHooks:    []corecontext.PostSummaryHook{restore.Hook()},
-					SystemPrompt:        ctxpack.WriterSummarySystemPrompt,
-					SummaryPrompt:       ctxpack.WriterSummaryPrompt,
-					UpdateSummaryPrompt: ctxpack.WriterUpdateSummaryPrompt,
-					TurnPrefixPrompt:    ctxpack.WriterTurnPrefixPrompt,
-				},
-			})
-		},
+		ContextManagerFactory: writerContextFactory,
 	}
 
 	editor := subagent.Config{
@@ -244,7 +235,22 @@ func BuildCoordinator(
 		},
 	}
 
-	subagentTool := subagent.New(architectShort, architectLong, writer, editor)
+	subagents := []subagent.Config{architectShort, architectLong, writer, editor}
+	subagents = append(subagents, buildWritingContestSubagents(writingContestDeps{
+		Config:               cfg,
+		WriterModel:          writerModel,
+		EditorModel:          editorModel,
+		CandidateWriterTools: candidateWriterTools,
+		DraftReviewerTools:   draftReviewerTools,
+		WriterContextFactory: writerContextFactory,
+		OnMessage:            onMsg,
+	})...)
+	subagentTool := newSubagentFallbackTool(
+		subagent.New(subagents...),
+		store,
+		architectModel,
+		bundle.Prompts.ArchitectLong,
+	)
 
 	coordinatorEngine := newContextManager(contextManagerConfig{
 		Model:            coordinatorModel,
@@ -266,9 +272,36 @@ func BuildCoordinator(
 		agentcore.WithMaxToolErrors(0),
 		agentcore.WithMaxRetries(subagentMaxRetries),
 		agentcore.WithContextManager(coordinatorEngine),
-		agentcore.WithStopGuard(reminder.NewStopGuard(store, nil)),
+		agentcore.WithStopGuard(reminder.NewStopGuard(store, nil, coordinatorRouteHint(cfg, store))),
 	)
 	return agent, askUser, restore, coordinatorEngine
+}
+
+func coordinatorRouteHint(cfg bootstrap.Config, st *store.Store) func() string {
+	policy := flowContestPolicy(cfg)
+	return func() string {
+		inst := hostflow.Route(hostflow.LoadState(st, policy))
+		if inst == nil {
+			return ""
+		}
+		return hostflow.FormatMessage(inst)
+	}
+}
+
+func flowContestPolicy(cfg bootstrap.Config) hostflow.ContestPolicy {
+	if !cfg.WritingContest.Enabled {
+		return hostflow.ContestPolicy{}
+	}
+	writers := make([]hostflow.ContestWriter, 0, len(cfg.WritingContest.Writers))
+	for _, writer := range cfg.WritingContest.Writers {
+		writers = append(writers, hostflow.ContestWriter{
+			Agent:       "writer_candidate_" + writer.ID,
+			WriterID:    writer.ID,
+			DisplayName: writer.Name,
+			Persona:     writer.Persona,
+		})
+	}
+	return hostflow.ContestPolicy{Enabled: len(writers) > 0, Writers: writers}
 }
 
 type saveFoundationResult struct {

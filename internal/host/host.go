@@ -18,6 +18,7 @@ import (
 	"github.com/voocel/ainovel-cli/internal/agents/ctxpack"
 	"github.com/voocel/ainovel-cli/internal/bootstrap"
 	"github.com/voocel/ainovel-cli/internal/domain"
+	"github.com/voocel/ainovel-cli/internal/host/audit"
 	"github.com/voocel/ainovel-cli/internal/host/exp"
 	"github.com/voocel/ainovel-cli/internal/host/flow"
 	"github.com/voocel/ainovel-cli/internal/host/imp"
@@ -43,8 +44,9 @@ type Host struct {
 	observer          *observer
 	router            *flow.Dispatcher
 	routerDetach      func()
-	usage             *UsageTracker
-	usageCancel       context.CancelFunc // 停掉 autoSaveLoop 并触发最后一次 flush
+	usage       *UsageTracker
+	usageCancel context.CancelFunc // 停掉 autoSaveLoop 并触发最后一次 flush
+	budget      *budgetGuard       // BudgetUSD > 0 时按累计成本告警/暂停
 
 	events   chan Event
 	streamCh chan string
@@ -109,7 +111,18 @@ func New(cfg bootstrap.Config, bundle assets.Bundle) (*Host, error) {
 	usageCtx, usageCancel := context.WithCancel(context.Background())
 	usage.StartAutoSave(usageCtx)
 
-	coordinator, askUser, restore, coordinatorCtxMgr := agents.BuildCoordinator(cfg, store, models, bundle, usage.Record)
+	// 预算闸门：包装 usage 回调，每次累计后检查（limit<=0 时 Check 为 no-op）。
+	// 动作回调在 Host 构造完成后 bind——它们需要 emitEvent / abortWith。
+	budget := newBudgetGuard(cfg.BudgetUSD, func() float64 {
+		cost, _, _, _, _ := usage.Totals()
+		return cost
+	})
+	recordUsage := func(agentName string, msg agentcore.AgentMessage) {
+		usage.Record(agentName, msg)
+		budget.Check()
+	}
+
+	coordinator, askUser, restore, coordinatorCtxMgr := agents.BuildCoordinator(cfg, store, models, bundle, recordUsage)
 	store.Signals.ClearStaleSignals()
 
 	h := &Host{
@@ -123,14 +136,16 @@ func New(cfg bootstrap.Config, bundle assets.Bundle) (*Host, error) {
 		writerRestore:     restore,
 		usage:             usage,
 		usageCancel:       usageCancel,
+		budget:            budget,
 		events:            make(chan Event, 100),
 		streamCh:          make(chan string, 256),
 		done:              make(chan struct{}, 4),
 		lifecycle:         lifecycleIdle,
 	}
 	h.observer = newObserver(coordinator, store, h.emitEvent, h.emitDelta, h.emitClear)
-	h.router = flow.NewDispatcher(coordinator, store)
+	h.router = flow.NewDispatcher(coordinator, store, contestPolicyFromConfig(cfg))
 	h.routerDetach = h.router.Attach()
+	budget.bind(h.onBudgetWarn, h.onBudgetExceeded)
 
 	if err := store.RunMeta.Init(cfg.Style, cfg.Provider, cfg.ModelName); err != nil {
 		slog.Error("初始化运行元信息失败", "module", "boot", "err", err)
@@ -278,6 +293,12 @@ func (h *Host) Steer(text string) {
 
 // Abort 暂停当前 coordinator。
 func (h *Host) Abort() bool {
+	return h.abortWith("用户手动暂停当前创作")
+}
+
+// abortWith 以指定事件文案暂停 coordinator。预算闸门等系统侧暂停复用同一条
+// 状态迁移路径，但不冒充"用户手动暂停"。
+func (h *Host) abortWith(summary string) bool {
 	h.mu.Lock()
 	running := h.lifecycle == lifecycleRunning
 	if running {
@@ -291,8 +312,38 @@ func (h *Host) Abort() bool {
 	// 失败事件，observer 凭此标志识别为 abort 衍生噪声并抑制。
 	h.observer.setAborting(true)
 	h.coordinator.Abort()
-	h.emitEvent(Event{Time: time.Now(), Category: "SYSTEM", Summary: "用户手动暂停当前创作", Level: "warn"})
+	h.emitEvent(Event{Time: time.Now(), Category: "SYSTEM", Summary: summary, Level: "warn"})
 	return true
+}
+
+// ── 预算闸门动作 ──
+
+// onBudgetWarn 预算达 80% 时的一次性告警（进程生命周期内只发一次）。
+func (h *Host) onBudgetWarn(cost, limit float64) {
+	slog.Warn("成本接近预算上限", "module", "budget", "cost_usd", cost, "budget_usd", limit)
+	h.emitEvent(Event{
+		Time:     time.Now(),
+		Category: "SYSTEM",
+		Summary:  fmt.Sprintf("成本告警：累计 $%.2f 已达预算 $%.2f 的 %.0f%%", cost, limit, cost/limit*100),
+		Level:    "warn",
+	})
+}
+
+// onBudgetExceeded 预算达 100% 时优雅暂停一次。
+// 复用 abortWith 路径：工具级 checkpoint 已保证暂停点可精确恢复；
+// 用户手动 Continue / 重启 Resume 即视为接受超支继续（guard 不会再次触发）。
+//
+// Abort 放 goroutine：本回调运行在 agent OnMessage 线程上，coordinator.Abort
+// 的 cancel 传播可能反过来等待消息分发收尾，同步调用有重入死锁风险。
+func (h *Host) onBudgetExceeded(cost, limit float64) {
+	slog.Warn("成本达到预算上限，自动暂停", "module", "budget", "cost_usd", cost, "budget_usd", limit)
+	h.emitEvent(Event{
+		Time:     time.Now(),
+		Category: "SYSTEM",
+		Summary:  fmt.Sprintf("预算耗尽：累计 $%.2f ≥ 预算 $%.2f，已自动暂停。输入内容继续即视为接受超支", cost, limit),
+		Level:    "error",
+	})
+	go h.abortWith("预算达到上限，系统自动暂停创作")
 }
 
 // Close 终止 coordinator 并关闭事件通道。
@@ -497,6 +548,7 @@ func (h *Host) Snapshot() UISnapshot {
 		TotalCacheWriteTokens:  cacheWrite,
 		TotalCostUSD:           cost,
 		TotalSavedUSD:          saved,
+		BudgetUSD:              h.cfg.BudgetUSD,
 		OverallCacheCapable:    overallCapable,
 		OverallRecentCacheRead: recentRead,
 		OverallRecentInput:     recentInput,
@@ -802,6 +854,22 @@ func truncate(s string, maxRunes int) string {
 	return string(runes[:maxRunes]) + "..."
 }
 
+func contestPolicyFromConfig(cfg bootstrap.Config) flow.ContestPolicy {
+	if !cfg.WritingContest.Enabled {
+		return flow.ContestPolicy{}
+	}
+	writers := make([]flow.ContestWriter, 0, len(cfg.WritingContest.Writers))
+	for _, writer := range cfg.WritingContest.Writers {
+		writers = append(writers, flow.ContestWriter{
+			Agent:       "writer_candidate_" + writer.ID,
+			WriterID:    writer.ID,
+			DisplayName: writer.Name,
+			Persona:     writer.Persona,
+		})
+	}
+	return flow.ContestPolicy{Enabled: len(writers) > 0, Writers: writers}
+}
+
 // ImportFrom 启动一次外部小说反推导入：切分 → 反推 foundation → 逐章分析落盘。
 // 与 Coordinator 互斥；导入完成后调用方可立即 Resume() 续写。
 // 返回的事件通道由 imp.Run 关闭，调用方负责消费（满则丢弃以防阻塞分析协程）。
@@ -868,4 +936,26 @@ func (h *Host) ImportSimulationProfile(ctx context.Context, path string) (<-chan
 // 只读到 Progress.CompletedChapters + 章节终稿 + 大纲 + premise 的一致快照。
 func (h *Host) Export(ctx context.Context, opts exp.Options) (*exp.Result, error) {
 	return exp.Run(ctx, exp.Deps{Store: h.store}, opts)
+}
+
+// Audit 对 premise + 已完成章节做合规敏感词扫描，报告落盘 meta/compliance_report.json。
+//
+// 与 Export 同语义：只读创作产物 + 写一份独立报告文件，不要求 Coordinator 空闲，
+// 写作中途可随时复查。词表 = 内置基线 + ~/.ainovel/audit_words.txt + ./audit_words.txt。
+func (h *Host) Audit(ctx context.Context) (*audit.Report, error) {
+	wd, _ := os.Getwd()
+	projectPath := ""
+	if wd != "" {
+		projectPath = filepath.Join(wd, "audit_words.txt")
+	}
+	homePath := ""
+	if dir := bootstrap.DefaultConfigDir(); dir != "" {
+		homePath = filepath.Join(dir, "audit_words.txt")
+	}
+	wordlist := audit.LoadWordlist(audit.LoadOptions{
+		BuiltinFS:   h.bundle.AuditFS,
+		HomePath:    homePath,
+		ProjectPath: projectPath,
+	})
+	return audit.Run(ctx, audit.Deps{Store: h.store, Wordlist: wordlist})
 }

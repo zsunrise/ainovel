@@ -16,6 +16,7 @@
 - **相关章节智能推荐** — 每章写作时从伏笔、角色出场、状态变化、关系四个维度自动推荐相关历史章节，配合下一章预告，确保 500+ 章长篇的连续性
 - **自适应上下文策略** — 根据总章节数自动切换全量 / 滑窗 / 分层摘要，支持 500+ 章长篇
 - **七维质量评审** — Editor 从设定一致性、角色行为、节奏、叙事连贯、伏笔、钩子、审美品质七个维度评审，审美维度细分描写质感/叙事手法/对话区分度/用词质量/情感打动力五项，每项必须引用原文举证
+- **黄金三章与合规扫描** — 前 3 章强制章级评审并使用更严评分门禁，`/audit` 可用可扩展词表生成敏感词风险报告
 - **用户实时干预** — 写作过程中随时在输入框注入修改意见（无需暂停），系统自动评估影响范围并重写受影响章节
 - **统一 TUI 入口** — 交互界面实时观察进度，也支持携带一句需求直接启动
 - **多 LLM 支持** — OpenRouter / Anthropic / Gemini / OpenAI 等等随意切换
@@ -264,6 +265,22 @@ ainovel-cli
 
 每条发现包含：问题描述、数据证据、改进建议（指向具体的 prompt/flow/config）。
 
+## 合规扫描
+
+在 TUI 中输入 `/audit` 可对故事前提和已完成章节做本地敏感词扫描。扫描不调用 LLM，不要求 Coordinator 空闲，结果写入：
+
+```text
+output/novel/meta/compliance_report.json
+```
+
+词表按三层合并，后加载的分类覆盖先加载的同名词条：
+
+1. 内置基线：`assets/audit/default.txt`
+2. 全局扩展：`~/.ainovel/audit_words.txt`
+3. 项目扩展：`./audit_words.txt`
+
+词表格式与内置文件一致：`[分类名]` 开启分类，之后每行一个词条；空行和 `#` 注释会被忽略。扫描采用子串匹配，报告会按章节列出分类、词条、命中次数和首次命中上下文。
+
 ## 仿写画像
 
 把参考文章放到当前启动目录的 `simulate/` 文件夹中，然后在 TUI 输入 `/simulate`。系统会递归读取 `.txt`、`.md`、`.markdown` 文件，用 architect 模型分析语料，并写入：
@@ -330,12 +347,13 @@ output/novel/meta/simulation_profile.json
 {
   "provider": "openrouter",
   "model": "google/gemini-2.5-flash",
+  "reasoning_effort": "high",
   "providers": {
     "openrouter": { "api_key": "sk-or-v1-xxx", "base_url": "https://openrouter.ai/api/v1" },
     "anthropic": { "api_key": "sk-ant-xxx" }
   },
   "roles": {
-    "writer": { "provider": "anthropic", "model": "claude-sonnet-4" },
+    "writer": { "provider": "anthropic", "model": "claude-sonnet-4", "reasoning_effort": "medium" },
     "architect": { "provider": "openrouter", "model": "google/gemini-2.5-pro" }
   }
 }
@@ -343,9 +361,47 @@ output/novel/meta/simulation_profile.json
 
 可配置的角色：`coordinator` / `architect` / `writer` / `editor`
 
+`reasoning_effort` 支持 `off` / `none` / `low` / `medium` / `high` / `xhigh`。`openai-responses` 未显式配置时会默认按 `high` 注入，避免走上游默认强度。
+
+#### 并行候选写作
+
+开启 `writing_contest` 后，正常写新章节时会先让多个 `writer_candidate_*` 并发写同一章候选稿；`draft_reviewer` 读取候选稿评审选优，把优胜稿复制为正式草稿；最后普通 `writer` 基于优胜稿修订、自审并 `commit_chapter`。
+
+```jsonc
+{
+  "writing_contest": {
+    "enabled": true,
+    "writers": [
+      { "id": "plot_weaver", "name": "结构推进型", "persona": "重视因果推进、伏笔回收和章节契约。" },
+      { "id": "hook_driver", "name": "强钩子型", "persona": "重视爽点、危机、反转和章末追读欲。" },
+      { "id": "character_heat", "name": "角色张力型", "persona": "重视人物欲望、关系拉扯和对话差异。" }
+    ],
+    "reviewer_persona": "优先选择最适合继续修订提交的一稿，不做平均融合。"
+  }
+}
+```
+
+`writers` 可配置 2-4 个。`id` 只能使用字母、数字、下划线和连字符；`persona` 建议写成高层创作画像或策略，不建议要求模型模仿某位具体作者的原文风格、桥段、角色或专有设定。
+
 #### 自定义代理
 
 选择任意 Provider 后填写代理地址即可，或使用 Custom Proxy 并指定 API 协议类型。自定义代理的 `api_key` 可选；如果你的代理不需要认证，可以省略：
+
+OpenAI 官方 Responses API 可直接使用 `openai-responses`。它走 `/v1/responses`，适合需要 Responses 模型能力的 OpenAI 模型：
+
+```jsonc
+{
+  "provider": "openai-responses",
+  "model": "gpt-5.1",
+  "reasoning_effort": "high",
+  "providers": {
+    "openai-responses": {
+      "api_key": "sk-xxx",
+      "models": ["gpt-5.1"]
+    }
+  }
+}
+```
 
 ```jsonc
 {
@@ -360,11 +416,27 @@ output/novel/meta/simulation_profile.json
 }
 ```
 
-支持的 Provider：`openrouter` / `anthropic` / `gemini` / `openai` / `deepseek` / `qwen` / `glm` / `grok` / `ollama` / `bedrock` 及任意自定义代理。
+如果代理提供 OpenAI Responses API，可把自定义代理的 `type` 写成 `openai-responses`：
+
+```jsonc
+{
+  "provider": "my-responses-proxy",
+  "model": "gpt-5.1",
+  "providers": {
+    "my-responses-proxy": {
+      "type": "openai-responses",
+      "api_key": "sk-xxx",
+      "base_url": "https://proxy.example.com/v1"
+    }
+  }
+}
+```
+
+支持的 Provider：`openrouter` / `anthropic` / `gemini` / `openai` / `openai-responses` / `deepseek` / `qwen` / `glm` / `grok` / `ollama` / `bedrock` 及任意自定义代理。
 
 关于 `api_key`：
 
-- `openrouter` / `anthropic` / `gemini` / `openai` / `deepseek` / `qwen` / `glm` / `grok` 这类托管接口通常需要填写 `api_key`
+- `openrouter` / `anthropic` / `gemini` / `openai` / `openai-responses` / `deepseek` / `qwen` / `glm` / `grok` 这类托管接口通常需要填写 `api_key`
 - `ollama` 和 `bedrock` 允许不填 `api_key`
 - 显式指定了 `type` 的自定义代理允许不填 `api_key`
 
@@ -401,7 +473,7 @@ output/{novel_name}/
 │   ├── 01.md
 │   └── ...
 ├── summaries/          # 章节摘要（JSON）
-├── drafts/             # 章节草稿
+├── drafts/             # 章节草稿；并行候选写作会生成 drafts/01.candidates/
 ├── reviews/            # 评审报告
 ├── meta/
 │   ├── premise.md      # 故事前提
@@ -411,6 +483,7 @@ output/{novel_name}/
 │   ├── characters.json # 角色档案
 │   ├── world_rules.json# 世界规则
 │   ├── progress.json   # 进度状态
+│   ├── compliance_report.json # /audit 合规扫描报告
 │   ├── timeline.json   # 时间线
 │   ├── foreshadow.json # 伏笔台账
 │   ├── state_changes.json # 角色状态变化记录

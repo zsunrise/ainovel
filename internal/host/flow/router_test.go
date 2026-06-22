@@ -77,6 +77,32 @@ func TestRoute_SteeringDelegatesToLLM(t *testing.T) {
 	}
 }
 
+func TestRoute_GoldenChapterRequiresChapterReview(t *testing.T) {
+	p := writingProgress([]int{1}, domain.FlowWriting)
+	p.Layered = false
+	got := Route(State{Progress: p, LastCompleted: 1})
+	if got == nil || got.Agent != "editor" {
+		t.Fatalf("expected editor for golden chapter review, got %+v", got)
+	}
+	if got.Chapter != 1 {
+		t.Fatalf("Chapter = %d, want 1", got.Chapter)
+	}
+	for _, want := range []string{"黄金三章", "read_chapter", "save_review", "scope=chapter", "chapter=1"} {
+		if !contains(got.Task, want) {
+			t.Fatalf("golden review task missing %q: %s", want, got.Task)
+		}
+	}
+}
+
+func TestRoute_GoldenChapterWithReviewContinues(t *testing.T) {
+	p := writingProgress([]int{1}, domain.FlowWriting)
+	p.Layered = false
+	got := Route(State{Progress: p, LastCompleted: 1, HasLastChapterReview: true})
+	if got == nil || got.Agent != "writer" || got.Task != "写第 2 章" {
+		t.Fatalf("expected writer to continue after golden review, got %+v", got)
+	}
+}
+
 func TestRoute_ArcEndNeedsReview(t *testing.T) {
 	p := writingProgress([]int{10}, domain.FlowWriting)
 	s := State{
@@ -95,6 +121,11 @@ func TestRoute_ArcEndNeedsReview(t *testing.T) {
 	if got.Reason != "弧末评审未完成" {
 		t.Errorf("reason mismatch: %q", got.Reason)
 	}
+	for _, want := range []string{"save_review", "scope=arc", "chapter=10", "第 10 章"} {
+		if !contains(got.Task, want) {
+			t.Fatalf("arc review task missing %q: %s", want, got.Task)
+		}
+	}
 }
 
 func TestRoute_ArcEndHasReviewNeedsSummary(t *testing.T) {
@@ -112,6 +143,11 @@ func TestRoute_ArcEndHasReviewNeedsSummary(t *testing.T) {
 	got := Route(s)
 	if got == nil || got.Agent != "editor" || got.Reason != "弧摘要未完成" {
 		t.Fatalf("expected arc summary editor call, got %+v", got)
+	}
+	for _, want := range []string{"save_arc_summary", "volume=1", "arc=2", "chapter=10"} {
+		if !contains(got.Task, want) {
+			t.Fatalf("arc summary task missing %q: %s", want, got.Task)
+		}
 	}
 }
 
@@ -132,6 +168,11 @@ func TestRoute_VolumeEndNeedsVolumeSummary(t *testing.T) {
 	got := Route(s)
 	if got == nil || got.Reason != "卷摘要未完成" {
 		t.Fatalf("expected volume summary request, got %+v", got)
+	}
+	for _, want := range []string{"save_volume_summary", "volume=1", "chapter=20"} {
+		if !contains(got.Task, want) {
+			t.Fatalf("volume summary task missing %q: %s", want, got.Task)
+		}
 	}
 }
 
@@ -157,6 +198,11 @@ func TestRoute_NeedsArcExpansion(t *testing.T) {
 	}
 	if got.Reason != "下一弧骨架待展开" {
 		t.Errorf("reason mismatch: %q", got.Reason)
+	}
+	for _, want := range []string{"save_foundation", "type=expand_arc", "volume=1", "arc=3"} {
+		if !contains(got.Task, want) {
+			t.Fatalf("expand arc task missing %q: %s", want, got.Task)
+		}
 	}
 }
 
@@ -185,7 +231,7 @@ func TestRoute_NeedsNewVolume(t *testing.T) {
 func TestRoute_NormalContinue(t *testing.T) {
 	p := writingProgress([]int{1, 2, 3}, domain.FlowWriting)
 	p.TotalChapters = 20
-	got := Route(State{Progress: p, LastCompleted: 3})
+	got := Route(State{Progress: p, LastCompleted: 3, HasLastChapterReview: true})
 	if got == nil || got.Agent != "writer" {
 		t.Fatalf("expected writer for next chapter, got %+v", got)
 	}
@@ -194,6 +240,115 @@ func TestRoute_NormalContinue(t *testing.T) {
 	}
 	if got.Chapter != 4 {
 		t.Errorf("expected Chapter=4, got %d", got.Chapter)
+	}
+}
+
+func TestRoute_WritingContestStartsParallelCandidates(t *testing.T) {
+	p := writingProgress([]int{1}, domain.FlowWriting)
+	p.Layered = false
+	got := Route(State{
+		Progress:             p,
+		LastCompleted:        1,
+		HasLastChapterReview: true,
+		Contest: ContestState{
+			Enabled: true,
+			Chapter: 2,
+			Writers: []ContestWriter{
+				{Agent: "writer_candidate_alpha", WriterID: "alpha"},
+				{Agent: "writer_candidate_beta", WriterID: "beta"},
+				{Agent: "writer_candidate_gamma", WriterID: "gamma"},
+			},
+			RequiredCandidates: 3,
+		},
+	})
+	if got == nil || len(got.Tasks) != 3 {
+		t.Fatalf("expected parallel candidate tasks, got %+v", got)
+	}
+	for _, task := range got.Tasks {
+		if task.Agent == "" || task.Task == "" {
+			t.Fatalf("candidate task should include agent and task: %+v", got.Tasks)
+		}
+	}
+	if got.Chapter != 2 {
+		t.Fatalf("Chapter = %d, want 2", got.Chapter)
+	}
+	msg := FormatMessage(got)
+	for _, want := range []string{"subagent", "tasks", "writer_candidate_alpha", "writer_candidate_beta", "writer_candidate_gamma"} {
+		if !contains(msg, want) {
+			t.Errorf("parallel message missing %q: %s", want, msg)
+		}
+	}
+}
+
+func TestRoute_WritingContestRoutesReviewerWhenCandidatesReady(t *testing.T) {
+	p := writingProgress([]int{1}, domain.FlowWriting)
+	p.Layered = false
+	got := Route(State{
+		Progress:             p,
+		LastCompleted:        1,
+		HasLastChapterReview: true,
+		Contest: ContestState{
+			Enabled:            true,
+			Chapter:            2,
+			RequiredCandidates: 3,
+			CandidateCount:     3,
+		},
+	})
+	if got == nil || got.Agent != "draft_reviewer" {
+		t.Fatalf("expected draft_reviewer, got %+v", got)
+	}
+	if got.Chapter != 2 {
+		t.Fatalf("Chapter = %d, want 2", got.Chapter)
+	}
+}
+
+func TestRoute_WritingContestRoutesWriterAfterSelection(t *testing.T) {
+	p := writingProgress([]int{1}, domain.FlowWriting)
+	p.Layered = false
+	got := Route(State{
+		Progress:             p,
+		LastCompleted:        1,
+		HasLastChapterReview: true,
+		Contest: ContestState{
+			Enabled:            true,
+			Chapter:            2,
+			RequiredCandidates: 3,
+			CandidateCount:     3,
+			Selected:           true,
+			FormalDraftReady:   true,
+		},
+	})
+	if got == nil || got.Agent != "writer" {
+		t.Fatalf("expected writer to revise selected draft, got %+v", got)
+	}
+	if got.Task != "基于候选选优结果修订并提交第 2 章" {
+		t.Fatalf("Task = %q", got.Task)
+	}
+}
+
+func TestRoute_WritingContestIgnoresFormalDraftWithoutSelection(t *testing.T) {
+	p := writingProgress([]int{1}, domain.FlowWriting)
+	p.Layered = false
+	got := Route(State{
+		Progress:             p,
+		LastCompleted:        1,
+		HasLastChapterReview: true,
+		Contest: ContestState{
+			Enabled:          true,
+			Chapter:          2,
+			FormalDraftReady: true,
+			Writers: []ContestWriter{
+				{Agent: "writer_candidate_alpha", WriterID: "alpha"},
+				{Agent: "writer_candidate_beta", WriterID: "beta"},
+			},
+			RequiredCandidates: 2,
+		},
+	})
+	if got == nil || got.Agent != "writer" {
+		t.Fatalf("expected normal writer fallback, got %+v", got)
+	}
+	if got.Task != "写第 2 章" {
+		t.Fatalf("Task = %q, want normal write task", got.Task)
 	}
 }
 
@@ -219,10 +374,13 @@ func TestRoute_ArcEndNonLayeredSkipsBoundary(t *testing.T) {
 
 func TestFormatMessage(t *testing.T) {
 	msg := FormatMessage(&Instruction{Agent: "writer", Task: "写第 5 章", Reason: "续写"})
-	for _, want := range []string{"[Host 下达指令]", "writer", "写第 5 章", "续写", "不要先调 novel_context"} {
+	for _, want := range []string{"[Host 下达指令]", `"agent":"writer"`, `"task":"写第 5 章"`, "续写", "不要先调 novel_context"} {
 		if !contains(msg, want) {
 			t.Errorf("message missing %q: %s", want, msg)
 		}
+	}
+	if contains(msg, "subagent(writer") {
+		t.Fatalf("message should not use pseudo function syntax: %s", msg)
 	}
 }
 
